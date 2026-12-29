@@ -1,6 +1,8 @@
 import type { AWS } from './AWS.mts';
 
 export interface Results<I> {
+  pages(): AsyncGenerator<I[]>;
+
   batched(consumer: (items: Readonly<I[]>) => Promise<void> | void): Promise<void> | void;
 
   all(): Promise<Readonly<I[]>> | Readonly<I[]>;
@@ -23,18 +25,25 @@ export class Paged<K, I> implements Results<I> {
     this._pageLimit = pageLimit;
   }
 
+  async *pages(): AsyncGenerator<I[]> {
+    let lastKey: K | undefined;
+    for (let page = 0; page < this._pageLimit; ++page) {
+      // Track work on the current page without holding close() open while the reader is idle.
+      const [pageItems, nextKey]: [I[], K] = await this._aws.do(() => this._fn(lastKey));
+      yield pageItems;
+      lastKey = nextKey;
+      if (!lastKey) {
+        return;
+      }
+    }
+    throw new Error('Too many items');
+  }
+
   batched(consumer: (items: I[]) => Promise<void> | void): Promise<void> {
     return this._aws.do(async () => {
-      let lastKey: K | undefined;
-      for (let page = 0; page < this._pageLimit; ++page) {
-        const [pageItems, nextKey]: [I[], K] = await this._fn(lastKey);
-        await consumer(pageItems);
-        lastKey = nextKey;
-        if (!lastKey) {
-          return;
-        }
+      for await (const items of this.pages()) {
+        await consumer(items);
       }
-      throw new Error('Too many items');
     });
   }
 
