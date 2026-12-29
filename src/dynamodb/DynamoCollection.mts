@@ -412,24 +412,23 @@ export class DynamoCollection<T extends IDable> extends BaseCollection<T> {
     K extends string & keyof T,
     F extends readonly (string & keyof T)[],
   >(filterAttribute: K | undefined, filterValue: T[K] | undefined, returnAttributes?: F) {
-    if (!filterAttribute) {
-      const items = await this._ddb.getAllItems(this._tableName, returnAttributes).all(); // TODO: avoid loading all items in memory
-      for (const item of items) {
-        yield fromDynamoItem(item) as Pick<T, F[number]>;
-      }
-    } else if (this.indices.isUniqueIndex(filterAttribute)) {
+    if (filterAttribute && this.indices.isUniqueIndex(filterAttribute)) {
       const item = await this.internalGet(filterAttribute, filterValue!, returnAttributes);
       if (item) {
         yield item;
       }
-    } else {
-      const items = await this._ddb.getItemsBySecondaryKey(
-        this._tableName,
-        escapeName(filterAttribute),
-        toDynamoItem(makeKeyValue(filterAttribute, filterValue)),
-        returnAttributes,
-        false,
-      );
+      return;
+    }
+
+    const results = filterAttribute
+      ? this._ddb._itemsBySecondaryKey(
+          this._tableName,
+          escapeName(filterAttribute),
+          toDynamoItem(makeKeyValue(filterAttribute, filterValue)),
+          returnAttributes,
+        )
+      : this._ddb.getAllItems(this._tableName, returnAttributes);
+    for await (const items of results.pages()) {
       for (const item of items) {
         yield fromDynamoItem(item) as Pick<T, F[number]>;
       }
