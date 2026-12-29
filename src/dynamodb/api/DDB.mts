@@ -72,6 +72,12 @@ interface DDBScanResponse extends DDBResponse {
   LastEvaluatedKey?: DDBItem;
 }
 
+interface IndexCursor {
+  startKey?: DDBItem;
+  page?: DDBScanResponse;
+  offset?: number;
+}
+
 export interface DDBProvisionedThroughput {
   ReadCapacityUnits: number;
   WriteCapacityUnits: number;
@@ -130,6 +136,7 @@ interface GlobalSecondaryIndexDefinition {
 const AWS_URL_FORMAT = /^([^:]*):\/\/dynamodb\.([^.]+)\.amazonaws\.com(\/?.*)$/;
 const ResourceInUseException = 'ResourceInUseException';
 const ResourceNotFoundException = 'ResourceNotFoundException';
+const BATCH_GET_LIMIT = 100;
 
 function ifNotEmpty<T extends any[] | string>(l: T): T | undefined {
   return l.length ? l : undefined;
@@ -480,7 +487,7 @@ export class DDB {
       ConsistentRead: this._consistentRead,
     };
 
-    await this._callBatched(keys, 100, async (batchKeys) => {
+    await this._callBatched(keys, BATCH_GET_LIMIT, async (batchKeys) => {
       const data: DDBBatchGetResponse = await this._call('BatchGetItem', {
         RequestItems: makeKeyValue(tableName, {
           ...tableQuery,
@@ -563,6 +570,16 @@ export class DDB {
     requestedAttrs: readonly string[] | undefined,
     limitOne: boolean,
   ): Promise<DDBItem[]> {
+    return this._itemsBySecondaryKey(tableName, indexName, key, requestedAttrs, limitOne).all();
+  }
+
+  /** @internal */ _itemsBySecondaryKey(
+    tableName: string,
+    indexName: string,
+    key: DDBItem,
+    requestedAttrs: readonly string[] | undefined,
+    limitOne = false,
+  ): Paged<IndexCursor | undefined, DDBItem> {
     // https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
     const colocatedAttrs = ['id'];
     const nonColocatedAttrs: string[] = [];
@@ -589,35 +606,37 @@ export class DDB {
       ConsistentRead: false, // cannot be true for Global Secondary Index
       ReturnConsumedCapacity: 'TOTAL',
     };
-    let items: DDBItem[];
-    if (limitOne) {
-      const response: DDBScanResponse = await this._call('Query', {
-        ...query,
-        Limit: 1,
-      });
-      items = response.Items;
-    } else {
-      items = await new Paged(this._aws, async (lastKey) => {
-        const response: DDBScanResponse = await this._call('Query', {
+    const tableAttrs = ifNotEmpty(nonColocatedAttrs);
+    if (tableAttrs && !limitOne) {
+      // A one-key tail uses GetItem, which does not add the key to its projection.
+      tableAttrs.push('id');
+    }
+    return new Paged<IndexCursor | undefined, DDBItem>(this._aws, async (cursor) => {
+      const page =
+        cursor?.page ??
+        (await this._call<DDBScanResponse>('Query', {
           ...query,
-          ExclusiveStartKey: lastKey,
-        });
-        return [response.Items, response.LastEvaluatedKey];
-      }).all();
-    }
+          Limit: limitOne ? 1 : undefined,
+          ExclusiveStartKey: cursor?.startKey,
+        }));
+      const next =
+        !limitOne && page.LastEvaluatedKey ? { startKey: page.LastEvaluatedKey } : undefined;
+      if (requestedAttrs && !nonColocatedAttrs.length) {
+        return [page.Items, next];
+      }
 
-    if (!items.length || (requestedAttrs && !nonColocatedAttrs.length)) {
-      return items;
-    }
-
-    const pkItems = await this.batchGetItems(
-      tableName,
-      items.map(({ id }) => ({ id: id! })),
-      ifNotEmpty(nonColocatedAttrs),
-    );
-    return items
-      .map((item, i) => (pkItems[i] ? { ...item, ...pkItems[i] } : null))
-      .filter((item) => item) as DDBItem[];
+      // Finish this index page one BatchGetItem request at a time before advancing the query.
+      const start = cursor?.offset ?? 0;
+      const end = start + BATCH_GET_LIMIT;
+      const batch = page.Items.slice(start, end);
+      const pkItems = await this.batchGetItems(
+        tableName,
+        batch.map(({ id }) => ({ id: id! })),
+        tableAttrs,
+      );
+      const items = batch.flatMap((item, j) => (pkItems[j] ? [{ ...item, ...pkItems[j] }] : []));
+      return [items, end < page.Items.length ? { page, offset: end } : next];
+    });
   }
 
   async deleteItem(tableName: string, key: DDBItem): Promise<void> {
