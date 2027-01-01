@@ -104,19 +104,18 @@ export class PostgresCollection<T extends IDable> extends BaseCollection<T> {
     K extends string & keyof T,
     F extends readonly (string & keyof T)[],
   >(filterAttribute: K | undefined, filterValue: T[K] | undefined, returnAttributes?: F) {
-    // TODO: ideally use cursors here to avoid loading all data into memory at once
-    // https://www.postgresql.org/docs/current/plpgsql-cursors.html
     let raw: PgQueryArrayResultT<[string, string]>;
     if (!filterAttribute) {
       raw = await this._runTableQuery('SELECT_ALL');
     } else if (filterAttribute === 'id') {
       raw = await this._runTableQuery('SELECT_ID', serialiseValue(filterValue));
     } else {
-      raw = await this._runTableQuery(
-        'SELECT_ALL_BY',
-        filterAttribute,
-        serialiseValue(filterValue),
-      );
+      const text = this._queryText('SELECT_ALL_BY');
+      const values = [filterAttribute, serialiseValue(filterValue)];
+      for await (const row of readCursor(this._pool, text, values)) {
+        yield fromHStore<T, F>(row, returnAttributes);
+      }
+      return;
     }
     for (const row of raw.rows) {
       yield fromHStore<T, F>(row, returnAttributes);
@@ -142,10 +141,7 @@ export class PostgresCollection<T extends IDable> extends BaseCollection<T> {
     await this._pool.query(withIdentifiers(STATEMENTS.DROP_TABLE, { T: this._tableName }));
   }
 
-  /** @internal */ private _runTableQuery<R extends any[] = unknown[]>(
-    queryName: keyof typeof STATEMENTS,
-    ...values: unknown[]
-  ): Promise<PgQueryArrayResultT<R>> {
+  /** @internal */ private _queryText(queryName: keyof typeof STATEMENTS): string {
     if (this.closed) {
       throw new Error('Connection closed');
     }
@@ -156,13 +152,88 @@ export class PostgresCollection<T extends IDable> extends BaseCollection<T> {
       this._cachedQueries.set(queryName, cached);
     }
 
+    return cached;
+  }
+
+  /** @internal */ private _runTableQuery<R extends any[] = unknown[]>(
+    queryName: keyof typeof STATEMENTS,
+    ...values: unknown[]
+  ): Promise<PgQueryArrayResultT<R>> {
     return this._pool.query({
       name: `${this._tableName}_${queryName}`,
       rowMode: 'array',
-      text: cached,
+      text: this._queryText(queryName),
       values,
     });
   }
+}
+
+const BATCH_SIZE = 100;
+const activeCursors = new WeakMap<PgPoolT, number>();
+
+async function* readCursor(pool: PgPoolT, text: string, values: string[]) {
+  // Wrappers may read or remove another record from the same pool while we yield.
+  // Reserve before awaiting connect(), including when other collections race us.
+  const active = activeCursors.get(pool) ?? 0;
+  if (active >= pool.options.max - 1) {
+    const { rows } = await pool.query<[string, string]>({ rowMode: 'array', text, values });
+    yield* rows;
+    return;
+  }
+  activeCursors.set(pool, active + 1);
+  const releaseSlot = () => activeCursors.set(pool, activeCursors.get(pool)! - 1);
+  const client = await pool.connect().catch((error) => {
+    releaseSlot();
+    throw error;
+  });
+
+  // A checked-out client can disconnect while the consumer is paused between batches.
+  let disconnected: Error | undefined;
+  const onError = (error: Error) => {
+    disconnected = error;
+    releaseSlot();
+    client.release(error);
+  };
+  client.once('error', onError);
+
+  let lastBatch: [string, string][];
+  try {
+    await client.query('BEGIN READ ONLY');
+    await client.query(`DECLARE collection_values NO SCROLL CURSOR FOR ${text}`, values);
+    for (;;) {
+      const { rows } = await client.query<[string, string]>({
+        rowMode: 'array',
+        text: `FETCH FORWARD ${BATCH_SIZE} FROM collection_values`,
+      });
+      if (rows.length < BATCH_SIZE) {
+        lastBatch = rows;
+        break;
+      }
+      for (const row of rows) {
+        yield row;
+        if (disconnected) {
+          throw disconnected;
+        }
+      }
+    }
+  } finally {
+    if (!disconnected) {
+      // Ending the read-only transaction closes the cursor, even on early return or error.
+      let clean = false;
+      try {
+        await client.query('ROLLBACK');
+        clean = true;
+      } finally {
+        client.off('error', onError);
+        if (!disconnected) {
+          releaseSlot();
+          client.release(!clean);
+        }
+      }
+    }
+  }
+  // The last partial batch no longer needs the connection.
+  yield* lastBatch;
 }
 
 const STATEMENTS = {
